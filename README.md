@@ -299,6 +299,21 @@ npm run dev
 
 App runs at **http://localhost:5173** (or `:5174` if that port is busy).
 
+### 5. Running with Docker Compose
+
+If you prefer to run NIDHI in containers, you can spin up the entire stack (React Frontend, FastAPI Backend, and PostgreSQL database) using Docker Compose:
+
+1. Configure your environment variables in the root `.env` (both Firebase variables and the backend Gemini API key).
+2. Start the stack:
+   ```bash
+   docker-compose up --build
+   ```
+3. Once booted, access the services:
+   - **Web Application (Frontend):** [http://localhost](http://localhost) (port 80)
+   - **Backend API:** [http://localhost:8000](http://localhost:8000)
+   - **Interactive API Documentation:** [http://localhost:8000/docs](http://localhost:8000/docs)
+   - **PostgreSQL Database:** `localhost:5432`
+
 ---
 
 ## CSV Portfolio Import
