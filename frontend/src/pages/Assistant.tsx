@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { usePortfolio } from "../context/PortfolioContext";
 import { useAuth } from "../context/AuthContext";
 import {
@@ -12,74 +12,136 @@ import {
   Trash2,
   AlertCircle,
   Clock,
-  MessageSquare
+  MessageSquare,
+  MessageSquarePlus,
+  Plus,
+  X
 } from "lucide-react";
-
-interface ChatMessage {
-  role: "user" | "assistant";
-  content: string;
-  timestamp: number;
-}
+import {
+  loadUserThreadStore,
+  saveUserThreadStore,
+  startOrFocusNewThread,
+  appendMessageToThread,
+  selectUserThread,
+  clearActiveUserThread,
+  deleteUserThread,
+  hasUserMessages
+} from "../utils/chatThreads";
+import type {
+  ChatMessage,
+  ChatThread,
+  UserThreadStore
+} from "../utils/chatThreads";
 
 export const Assistant: React.FC = () => {
   const location = useLocation();
+  const navigate = useNavigate();
   const { holdings } = usePortfolio();
   const { profile, user } = useAuth();
 
-  const HISTORY_KEY = `nidhi_chat_history_${user?.uid || "guest"}`;
+  const uid = user?.uid || "guest";
 
-  const [messages, setMessages] = useState<ChatMessage[]>(() => {
-    try {
-      const stored = localStorage.getItem(HISTORY_KEY);
-      if (stored) return JSON.parse(stored);
-    } catch {}
-    return [];
-  });
-
+  const [store, setStore] = useState<UserThreadStore>(() => loadUserThreadStore(uid));
   const [inputVal, setInputVal] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [sendingState, setSendingState] = useState<{ uid: string; threadId: string } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
 
+  const loadedUidRef = useRef<string>(uid);
+  const handledPrefillRef = useRef<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
-  // Persist messages to localStorage whenever they change
+  // Isolate threads per account: reload when authenticated user UID changes without leaking prior user data
   useEffect(() => {
-    try {
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(messages));
-    } catch {}
-  }, [messages, HISTORY_KEY]);
+    if (loadedUidRef.current !== uid) {
+      const nextStore = loadUserThreadStore(uid);
+      loadedUidRef.current = uid;
+      setStore(nextStore);
+      setInputVal("");
+      setErrorMsg(null);
+    }
+  }, [uid]);
+
+  // Persist user-scoped threads only after confirming store ownership matches active user UID
+  useEffect(() => {
+    if (loadedUidRef.current !== uid || store.userId !== uid) return;
+    saveUserThreadStore(uid, store);
+  }, [store, uid]);
+
+  const userThreads: ChatThread[] =
+    store.userId === uid ? store.threads.filter((t) => t.userId === uid) : [];
+  const activeThread: ChatThread | null =
+    userThreads.find((t) => t.id === store.activeThreadId) ?? userThreads[0] ?? null;
+  const messages: ChatMessage[] = activeThread?.messages ?? [];
+
+  const isCurrentThreadLoading =
+    sendingState !== null &&
+    sendingState.uid === uid &&
+    sendingState.threadId === activeThread?.id;
+  const loading = isCurrentThreadLoading;
 
   // Load prefill query if redirected from another page (like Learning Center)
   useEffect(() => {
+    if (loadedUidRef.current !== uid || store.userId !== uid) return;
     const state = location.state as { prefillQuery?: string } | null;
-    if (state?.prefillQuery) {
-      handleSend(state.prefillQuery);
-    } else if (messages.length === 0) {
-      const welcomeMsg: ChatMessage = {
-        role: "assistant",
-        content:
-          "Hello! I am NIDHI, your AI Financial Assistant. I have analyzed your profile and current holdings.\n\nAsk me anything about your asset allocation, risk parameters, or suitability recommendations! You can use the quick-start prompts below.",
-        timestamp: Date.now()
-      };
-      setMessages([welcomeMsg]);
+    const prefillQuery = state?.prefillQuery;
+    if (!prefillQuery) return;
+
+    const prefillKey = `${uid}:${location.key}:${prefillQuery}`;
+    if (handledPrefillRef.current === prefillKey) return;
+    handledPrefillRef.current = prefillKey;
+
+    let targetThread: ChatThread | null = activeThread;
+    if (!targetThread || hasUserMessages(targetThread)) {
+      const nextStore = startOrFocusNewThread(store, uid);
+      setStore(nextStore);
+      targetThread =
+        nextStore.threads.find((t) => t.id === nextStore.activeThreadId) ?? null;
+    }
+
+    navigate(location.pathname, { replace: true, state: null });
+
+    if (targetThread) {
+      void handleSend(prefillQuery, {
+        threadId: targetThread.id,
+        baseMessages: targetThread.messages
+      });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [location.state]);
+  }, [location.state, uid, store.userId]);
 
-  // Scroll to bottom on new messages
+  // Scroll to bottom on new messages or thread switch
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, loading]);
+  }, [messages.length, isCurrentThreadLoading, activeThread?.id]);
 
-  const handleSend = async (text: string) => {
-    if (!text.trim() || loading) return;
+  const handleSend = async (
+    text: string,
+    targetOverride?: { threadId: string; baseMessages: ChatMessage[] }
+  ) => {
+    const trimmed = text.trim();
+    const targetUid = uid;
+    const targetThreadId = targetOverride?.threadId ?? activeThread?.id;
+    const baseMessages = targetOverride?.baseMessages ?? messages;
 
-    const userMsg: ChatMessage = { role: "user", content: text, timestamp: Date.now() };
-    const updatedMessages = [...messages, userMsg];
-    setMessages(updatedMessages);
-    setInputVal("");
-    setLoading(true);
+    if (!trimmed || !targetThreadId) return;
+    if (
+      sendingState !== null &&
+      sendingState.uid === targetUid &&
+      sendingState.threadId === targetThreadId
+    ) {
+      return;
+    }
+
+    const userMsg: ChatMessage = { role: "user", content: trimmed, timestamp: Date.now() };
+    const updatedMessages = [...baseMessages, userMsg];
+
+    setStore((prev) => appendMessageToThread(prev, targetUid, targetThreadId, userMsg));
+    if (!targetOverride) {
+      setInputVal("");
+    }
+    setSendingState({ uid: targetUid, threadId: targetThreadId });
     setErrorMsg(null);
 
     try {
@@ -115,21 +177,30 @@ export const Assistant: React.FC = () => {
       if (!response.ok) throw new Error("Chat assistant backend error");
 
       const data = await response.json();
-      setMessages((prev) => [
-        ...prev,
-        { role: "assistant", content: data.response, timestamp: Date.now() }
-      ]);
+      if (loadedUidRef.current === targetUid) {
+        const replyMsg: ChatMessage = {
+          role: "assistant",
+          content: data.response,
+          timestamp: Date.now()
+        };
+        setStore((prev) => appendMessageToThread(prev, targetUid, targetThreadId, replyMsg));
+      }
     } catch (err) {
       console.warn("FastAPI chat assistant unreachable, executing client-side fallback:", err);
-      setTimeout(() => {
-        const fallbackReply = runLocalChatFallback(text);
-        setMessages((prev) => [
-          ...prev,
-          { role: "assistant", content: fallbackReply, timestamp: Date.now() }
-        ]);
-      }, 1000);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      if (loadedUidRef.current === targetUid) {
+        const fallbackReply = runLocalChatFallback(trimmed);
+        const fallbackMsg: ChatMessage = {
+          role: "assistant",
+          content: fallbackReply,
+          timestamp: Date.now()
+        };
+        setStore((prev) => appendMessageToThread(prev, targetUid, targetThreadId, fallbackMsg));
+      }
     } finally {
-      setLoading(false);
+      setSendingState((prev) =>
+        prev && prev.uid === targetUid && prev.threadId === targetThreadId ? null : prev
+      );
     }
   };
 
@@ -336,15 +407,28 @@ export const Assistant: React.FC = () => {
     ];
   };
 
-  const clearChat = () => {
-    const welcomeMsg: ChatMessage = {
-      role: "assistant",
-      content: "Chat history cleared. I've reloaded your current profile context. How can I assist you now?",
-      timestamp: Date.now()
-    };
-    setMessages([welcomeMsg]);
+  const handleNewThread = () => {
+    setStore((prev) => startOrFocusNewThread(prev, uid));
+    setInputVal("");
     setErrorMsg(null);
-    localStorage.removeItem(HISTORY_KEY);
+    setTimeout(() => {
+      inputRef.current?.focus();
+    }, 0);
+  };
+
+  const handleSelectThread = (threadId: string) => {
+    setStore((prev) => selectUserThread(prev, uid, threadId));
+    setErrorMsg(null);
+  };
+
+  const handleDeleteThread = (threadId: string) => {
+    setStore((prev) => deleteUserThread(prev, uid, threadId));
+    setErrorMsg(null);
+  };
+
+  const clearChat = () => {
+    setStore((prev) => clearActiveUserThread(prev, uid));
+    setErrorMsg(null);
   };
 
   const formatTime = (ts: number) => {
@@ -373,98 +457,209 @@ export const Assistant: React.FC = () => {
     }
   };
 
-  // Group messages by date for history view (retaining original index)
-  const messagesWithIndex = messages.map((msg, idx) => ({ ...msg, originalIdx: idx }));
-
-  const groupedMessages = messagesWithIndex.reduce((acc, msg) => {
-    const dateLabel = formatDate(msg.timestamp);
+  // Group user threads by last updated date while retaining per-message jump support in active thread
+  const groupedThreads = userThreads.reduce((acc, thread) => {
+    const dateLabel = formatDate(thread.updatedAt);
     if (!acc[dateLabel]) acc[dateLabel] = [];
-    acc[dateLabel].push(msg);
+    acc[dateLabel].push(thread);
     return acc;
-  }, {} as Record<string, (ChatMessage & { originalIdx: number })[]>);
+  }, {} as Record<string, ChatThread[]>);
+
+  const userMessageCount = messages.filter((m) => m.role === "user").length;
 
   return (
-    <div className="flex flex-col h-[calc(100vh-8.5rem)] bg-zinc-950 border border-zinc-900 rounded-xl overflow-hidden shadow-xl">
+    <div className="flex flex-col h-[calc(100vh-8.5rem)] min-h-[420px] bg-zinc-950 border border-zinc-900 rounded-xl overflow-hidden shadow-xl">
       {/* Chat Header */}
-      <div className="bg-zinc-900 border-b border-zinc-800/80 px-6 py-4 flex justify-between items-center">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-indigo-950 flex items-center justify-center border border-indigo-900/60">
-            <Bot className="w-4.5 h-4.5 text-indigo-400" />
+      <div className="bg-zinc-900 border-b border-zinc-800/80 px-4 sm:px-6 py-4 flex justify-between items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-indigo-950 flex items-center justify-center border border-indigo-900/60 shrink-0">
+            <Bot className="w-4 h-4 text-indigo-400" />
           </div>
-          <div>
+          <div className="min-w-0">
             <h1 className="text-sm font-bold text-zinc-100 flex items-center gap-1.5">
-              AI Financial Assistant
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              <span className="truncate">AI Financial Assistant</span>
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
             </h1>
-            <p className="text-[10px] text-zinc-400 font-medium">
+            <p className="text-[10px] text-zinc-400 font-medium truncate">
               Portfolio Context: {holdings.length} Holdings • Goal: {profile?.goal || "None"} •{" "}
-              <span className="text-zinc-500">{messages.filter((m) => m.role === "user").length} messages in history</span>
+              <span className="text-zinc-500">{userMessageCount} messages in history</span>
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* Start New Chat Thread */}
+          <button
+            type="button"
+            onClick={handleNewThread}
+            title="New Chat"
+            aria-label="New Chat"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+          >
+            <MessageSquarePlus className="w-3.5 h-3.5 shrink-0" />
+            <span>New Chat</span>
+          </button>
+
           {/* Toggle History Panel */}
           <button
+            type="button"
             onClick={() => setShowHistory((v) => !v)}
             title="Chat History"
-            className={`p-2 rounded-lg transition-colors cursor-pointer ${showHistory ? "bg-zinc-700 text-zinc-200" : "text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800"}`}
+            aria-label="Chat History"
+            className={`p-2 rounded-lg transition-colors cursor-pointer shrink-0 ${
+              showHistory
+                ? "bg-zinc-700 text-zinc-200"
+                : "text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800"
+            }`}
           >
             <Clock className="w-4 h-4" />
           </button>
+
+          {/* Clear Current Thread */}
           <button
+            type="button"
             onClick={clearChat}
             title="Clear Conversation"
-            className="text-zinc-500 hover:text-zinc-300 p-2 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer"
+            aria-label="Clear Conversation"
+            className="text-zinc-500 hover:text-zinc-300 p-2 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer shrink-0"
           >
             <Trash2 className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      <div className="flex flex-1 overflow-hidden">
-        {/* History Sidebar */}
+      <div className="relative flex flex-1 min-h-0 overflow-hidden">
+        {/* History Sidebar (User-Scoped Threads) */}
         {showHistory && (
-          <div className="w-64 border-r border-zinc-800/80 bg-zinc-950/80 flex flex-col overflow-hidden shrink-0">
-            <div className="px-4 py-3 border-b border-zinc-800/60 flex items-center gap-2">
-              <MessageSquare className="w-3.5 h-3.5 text-indigo-400" />
-              <span className="text-[10px] font-bold text-zinc-300 uppercase tracking-wider">Conversation History</span>
+          <aside className="absolute inset-y-0 left-0 z-20 md:static w-72 md:w-64 border-r border-zinc-800/80 bg-zinc-950/95 md:bg-zinc-950/80 backdrop-blur-sm md:backdrop-blur-none flex flex-col min-h-0 overflow-hidden shrink-0 shadow-2xl md:shadow-none">
+            <div className="px-4 py-3 border-b border-zinc-800/60 flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <MessageSquare className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                <span className="text-[10px] font-bold text-zinc-300 uppercase tracking-wider truncate">
+                  Conversation History
+                </span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleNewThread}
+                  title="New Thread"
+                  className="flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-semibold bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-zinc-100 transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3 h-3 text-indigo-400" />
+                  <span>New</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowHistory(false)}
+                  title="Close History"
+                  className="md:hidden p-1 rounded-md text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
-            <div className="flex-1 overflow-y-auto p-3 space-y-4">
-              {Object.keys(groupedMessages).length === 0 ? (
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-4">
+              {Object.keys(groupedThreads).length === 0 ? (
                 <p className="text-[10px] text-zinc-600 text-center py-4">No history yet</p>
               ) : (
-                Object.entries(groupedMessages).map(([date, msgs]) => (
+                Object.entries(groupedThreads).map(([date, threads]) => (
                   <div key={date}>
-                    <p className="text-[9px] uppercase font-bold text-zinc-600 tracking-widest mb-2">{date}</p>
-                    <div className="space-y-1.5">
-                      {msgs
-                        .filter((m) => m.role === "user")
-                        .map((m, i) => (
-                          <button
-                            key={i}
-                            onClick={() => scrollToMessage(m.originalIdx)}
-                            className="w-full text-left p-2 bg-zinc-900/60 hover:bg-zinc-800 border border-zinc-800/60 rounded-lg transition-colors cursor-pointer group"
+                    <p className="text-[9px] uppercase font-bold text-zinc-600 tracking-widest mb-2">
+                      {date}
+                    </p>
+                    <div className="space-y-2">
+                      {threads.map((thread) => {
+                        const isActive = thread.id === activeThread?.id;
+                        const threadUserMsgs = thread.messages
+                          .map((msg, idx) => ({ ...msg, originalIdx: idx }))
+                          .filter((m) => m.role === "user");
+
+                        return (
+                          <div
+                            key={thread.id}
+                            className={`rounded-lg border transition-colors ${
+                              isActive
+                                ? "bg-zinc-900 border-indigo-500/50"
+                                : "bg-zinc-900/60 hover:bg-zinc-800 border-zinc-800/60"
+                            }`}
                           >
-                            <p className="text-[10px] text-zinc-400 group-hover:text-zinc-200 truncate leading-relaxed">
-                              {m.content}
-                            </p>
-                            <span className="text-[8px] text-zinc-600 mt-0.5 block">{formatTime(m.timestamp)}</span>
-                          </button>
-                        ))}
+                            <div
+                              onClick={() => handleSelectThread(thread.id)}
+                              role="button"
+                              tabIndex={0}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  handleSelectThread(thread.id);
+                                }
+                              }}
+                              className="w-full text-left p-2.5 cursor-pointer group flex items-start justify-between gap-2"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <p
+                                  className={`text-[11px] font-medium truncate leading-snug ${
+                                    isActive
+                                      ? "text-zinc-100"
+                                      : "text-zinc-400 group-hover:text-zinc-200"
+                                  }`}
+                                >
+                                  {thread.title}
+                                </p>
+                                <span className="text-[9px] text-zinc-600 mt-0.5 block">
+                                  {formatTime(thread.updatedAt)} • {threadUserMsgs.length}{" "}
+                                  {threadUserMsgs.length === 1 ? "msg" : "msgs"}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeleteThread(thread.id);
+                                }}
+                                title="Delete Thread"
+                                aria-label={`Delete thread ${thread.title}`}
+                                className="p-1 rounded text-zinc-600 hover:text-red-400 hover:bg-zinc-800/70 transition-colors cursor-pointer shrink-0 opacity-70 group-hover:opacity-100"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+
+                            {/* Jump to specific user messages inside the currently active thread */}
+                            {isActive && threadUserMsgs.length > 0 && (
+                              <div className="px-2.5 pb-2 pt-1 border-t border-zinc-800/50 space-y-1">
+                                {threadUserMsgs.map((m, i) => (
+                                  <button
+                                    key={`${thread.id}-${m.originalIdx}-${i}`}
+                                    type="button"
+                                    onClick={() => scrollToMessage(m.originalIdx)}
+                                    className="w-full text-left px-2 py-1 rounded bg-zinc-950/60 hover:bg-zinc-800 text-[10px] text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                                  >
+                                    <span className="truncate">{m.content}</span>
+                                    <span className="text-[8px] text-zinc-600 shrink-0">
+                                      {formatTime(m.timestamp)}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 ))
               )}
             </div>
-          </div>
+          </aside>
         )}
 
         {/* Messages Window */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-4">
+        <div className="flex-1 min-w-0 min-h-0 overflow-y-auto p-6 space-y-4">
           {messages.map((m, idx) => (
             <div
-              key={idx}
+              key={`${activeThread?.id || "none"}-${idx}`}
               id={`msg-${idx}`}
               className={`flex gap-4 max-w-3xl animate-fade-in p-2 rounded-xl transition-all duration-300 ${
                 m.role === "user" ? "ml-auto flex-row-reverse" : "mr-auto"
@@ -486,9 +681,9 @@ export const Assistant: React.FC = () => {
               </div>
 
               {/* Bubble */}
-              <div className={`flex flex-col gap-1 ${m.role === "user" ? "items-end" : "items-start"}`}>
+              <div className={`flex flex-col gap-1 min-w-0 ${m.role === "user" ? "items-end" : "items-start"}`}>
                 <div
-                  className={`p-4 rounded-xl border text-xs leading-relaxed whitespace-pre-wrap ${
+                  className={`p-4 rounded-xl border text-xs leading-relaxed whitespace-pre-wrap break-words ${
                     m.role === "user"
                       ? "bg-zinc-900 border-zinc-800 text-zinc-100"
                       : "bg-zinc-950/40 border-zinc-900/80 text-zinc-300 shadow-sm"
@@ -503,7 +698,7 @@ export const Assistant: React.FC = () => {
 
           {loading && (
             <div className="flex gap-4 max-w-3xl mr-auto animate-pulse">
-              <div className="w-8 h-8 rounded-lg bg-indigo-950/60 border border-indigo-900/50 flex items-center justify-center text-indigo-400">
+              <div className="w-8 h-8 rounded-lg bg-indigo-950/60 border border-indigo-900/50 flex items-center justify-center text-indigo-400 shrink-0">
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               </div>
               <div className="bg-zinc-950/30 border border-zinc-900/50 p-4 rounded-xl text-zinc-500 text-xs flex items-center gap-2">
@@ -525,13 +720,14 @@ export const Assistant: React.FC = () => {
 
       {/* Suggested Quick Prompts */}
       {!loading && getDynamicSuggestions().length > 0 && (
-        <div className="px-6 pb-2 space-y-2">
+        <div className="px-6 pb-2 space-y-2 shrink-0">
           <p className="text-[9px] uppercase tracking-wider text-zinc-500 font-semibold">Suggested Prompts</p>
           <div className="flex flex-wrap gap-2">
             {getDynamicSuggestions().map((s, idx) => (
               <button
                 key={idx}
-                onClick={() => handleSend(s)}
+                type="button"
+                onClick={() => void handleSend(s)}
                 className="py-1.5 px-3 border border-zinc-850 bg-zinc-950/60 hover:bg-zinc-900 hover:border-zinc-750 text-[11px] font-medium text-zinc-400 hover:text-zinc-200 transition-colors rounded-lg flex items-center gap-1 cursor-pointer"
               >
                 {s}
@@ -543,27 +739,28 @@ export const Assistant: React.FC = () => {
       )}
 
       {/* Input box */}
-      <div className="p-4 bg-zinc-900 border-t border-zinc-800/80">
+      <div className="p-4 bg-zinc-900 border-t border-zinc-800/80 shrink-0">
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            handleSend(inputVal);
+            void handleSend(inputVal);
           }}
           className="flex gap-2"
         >
           <input
+            ref={inputRef}
             type="text"
             required
             disabled={loading}
             value={inputVal}
             onChange={(e) => setInputVal(e.target.value)}
             placeholder="Ask about your risk, suitability check, or asset details..."
-            className="flex-1 bg-zinc-950 border border-zinc-800 rounded-lg py-2.5 px-4 text-xs text-zinc-100 focus:outline-none focus:border-zinc-700 transition-colors disabled:opacity-50"
+            className="flex-1 min-w-0 bg-zinc-950 border border-zinc-800 rounded-lg py-2.5 px-4 text-xs text-zinc-100 focus:outline-none focus:border-zinc-700 transition-colors disabled:opacity-50"
           />
           <button
             type="submit"
             disabled={loading || !inputVal.trim()}
-            className="w-10 h-10 bg-indigo-650 hover:bg-indigo-600 disabled:bg-zinc-850 disabled:text-zinc-650 text-white rounded-lg flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            className="w-10 h-10 bg-indigo-600 hover:bg-indigo-500 disabled:bg-zinc-850 disabled:text-zinc-650 text-white rounded-lg flex items-center justify-center transition-colors cursor-pointer shrink-0"
           >
             <Send className="w-4 h-4" />
           </button>
